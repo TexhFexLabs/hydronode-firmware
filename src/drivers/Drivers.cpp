@@ -693,6 +693,8 @@ public:
         if (singleShot_) {
             scd_.wakeUp();  // waits the 30 ms itself
             shot_ = 1;
+            shotReady_ = false;
+            shotStartedAt_ = millis();
             return shoot() ? kShotMs : 0;
         }
         // Periodic: the first result arrives 5 s after the start.
@@ -702,18 +704,30 @@ public:
     }
 
     uint32_t poll() override {
-        if (singleShot_ && shot_ == 1) {
-            uint16_t co2 = 0;
-            float t, rh;
-            scd_.readMeasurement(co2, t, rh);  // the first shot after waking up: discarded
-            shot_ = 2;
-            return shoot() ? kShotMs : 0;
+        if (singleShot_ && ok_ && (shot_ == 1 || shot_ == 2)) {
+            // Sensirion specifies 5000 ms nominal for measure_single_shot; poll data-ready with a
+            // short grace window so clock tolerance does not trigger a false scd4x:timeout.
+            bool ready = false;
+            if (scd_.getDataReadyStatus(ready) != 0 || !ready) {
+                if (millis() - shotStartedAt_ < kShotMaxMs) return kPollMs;
+                return 0;
+            }
+            if (shot_ == 1) {
+                uint16_t co2 = 0;
+                float t, rh;
+                scd_.readMeasurement(co2, t, rh);  // the first shot after waking up: discarded
+                shot_ = 2;
+                shotStartedAt_ = millis();
+                return shoot() ? kShotMs : 0;
+            }
+            shotReady_ = true;
+            return 0;
         }
         if (!singleShot_ && ok_) {
             // A new value every 5 s; the board naps between the checks.
             bool ready = false;
             if (scd_.getDataReadyStatus(ready) == 0 && ready) return 0;
-            if (millis() - waitedFrom_ < 11000) return 200;
+            if (millis() - waitedFrom_ < 11000) return kPollMs;
         }
         return 0;
     }
@@ -723,7 +737,12 @@ public:
         float t = NAN, rh = NAN;
         bool ok = false;
         if (ok_ && singleShot_) {
-            ok = shot_ == 2 && scd_.readMeasurement(co2, t, rh) == 0;
+            bool ready = shotReady_;
+            if (!ready && shot_ == 2) {
+                bool statusReady = false;
+                ready = scd_.getDataReadyStatus(statusReady) == 0 && statusReady;
+            }
+            ok = shot_ == 2 && ready && scd_.readMeasurement(co2, t, rh) == 0;
         } else if (ok_) {
             bool ready = false;
             ok = scd_.getDataReadyStatus(ready) == 0 && ready && scd_.readMeasurement(co2, t, rh) == 0;
@@ -738,6 +757,7 @@ public:
     void sleep() override {
         if (singleShot_ && ok_) scd_.powerDown();
         shot_ = 0;
+        shotReady_ = false;
     }
 
     uint32_t bootMs() const override { return 1000; }
@@ -746,6 +766,8 @@ public:
 
 private:
     static constexpr uint32_t kShotMs = 5000;
+    static constexpr uint32_t kShotMaxMs = 6500;
+    static constexpr uint32_t kPollMs = 200;
 
     // measure_single_shot (0x219D). The library's call waits the 5 s awake; this returns at
     // once and the board naps meanwhile.
@@ -761,7 +783,9 @@ private:
     bool singleShot_;
     bool ok_ = false;
     uint8_t shot_ = 0;
+    bool shotReady_ = false;
     uint32_t startedAt_ = 0;
+    uint32_t shotStartedAt_ = 0;
     uint32_t waitedFrom_ = 0;
 };
 
